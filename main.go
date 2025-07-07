@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -10,6 +11,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"log"
 )
+
+type GetParametersByPathApi interface {
+	GetParametersByPath(ctx context.Context, params *ssm.GetParametersByPathInput, optFns ...func(*ssm.Options)) (*ssm.GetParametersByPathOutput, error)
+}
 
 type DescribeImagesAPI interface {
 	DescribeImages(ctx context.Context, params *ec2.DescribeImagesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeImagesOutput, error)
@@ -28,7 +33,10 @@ func main() {
 	ssmClient := ssm.NewFromConfig(cfg)
 	ec2Client := ec2.NewFromConfig(cfg)
 
-	ssmMap := getParametersByPath(ssmClient, *path)
+	ssmMap, err := getParametersByPath(ssmClient, *path)
+	if err != nil {
+		log.Fatal(err.Error())
+	}
 
 	fmt.Printf("found %d parameters\n", len(ssmMap))
 
@@ -42,19 +50,20 @@ func main() {
 	fmt.Printf("found %d invalid AMI IDs\n", invalidAmiCount)
 }
 
-func getParametersByPath(client *ssm.Client, path string) map[string]string {
+func getParametersByPath(api GetParametersByPathApi, path string) (map[string]string, error) {
 	input := &ssm.GetParametersByPathInput{
 		Path:      &path,
 		Recursive: aws.Bool(true),
 	}
-	paginator := ssm.NewGetParametersByPathPaginator(client, input)
+	paginator := ssm.NewGetParametersByPathPaginator(api, input)
 
 	ssmMap := make(map[string]string)
 
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(context.Background())
 		if err != nil {
-			log.Fatalf("failed to get next page, %v", err)
+			log.Printf("failed to get next page, %v", err)
+			return nil, errors.New("failed to get next page")
 		}
 
 		for _, param := range page.Parameters {
@@ -64,7 +73,7 @@ func getParametersByPath(client *ssm.Client, path string) map[string]string {
 		}
 	}
 
-	return ssmMap
+	return ssmMap, nil
 }
 
 func verifyImageExists(api DescribeImagesAPI, id string) bool {
