@@ -41,6 +41,7 @@ func main() {
 	}
 
 	ec2Client := ec2.NewFromConfig(cfg)
+
 	regions, err := getAllRegions(ec2Client)
 	if err != nil {
 		log.Fatalf("unable to get AWS regions, %v", err)
@@ -49,12 +50,31 @@ func main() {
 	var wg sync.WaitGroup
 	for _, r := range regions {
 		wg.Add(1)
-		go deleteParametersForRegion(&wg, r, *path, *dryRun)
+		go deleteInvalidParametersForRegion(&wg, r, *path, *dryRun)
 	}
 	wg.Wait()
 }
 
-func deleteParametersForRegion(wg *sync.WaitGroup, region string, path string, dryRun bool) {
+func getAllRegions(api DescribeRegionsAPI) ([]string, error) {
+	input := &ec2.DescribeRegionsInput{
+		AllRegions: aws.Bool(false), // Only get enabled regions
+	}
+	result, err := api.DescribeRegions(context.Background(), input)
+	if err != nil {
+		return nil, fmt.Errorf("error fetching AWS regions: %w", err)
+	}
+
+	regions := make([]string, 0, len(result.Regions))
+	for _, region := range result.Regions {
+		if region.RegionName != nil {
+			regions = append(regions, *region.RegionName)
+		}
+	}
+
+	return regions, nil
+}
+
+func deleteInvalidParametersForRegion(wg *sync.WaitGroup, region string, path string, dryRun bool) {
 	defer wg.Done()
 	ctx := context.Background()
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
@@ -65,37 +85,53 @@ func deleteParametersForRegion(wg *sync.WaitGroup, region string, path string, d
 	ssmClient := ssm.NewFromConfig(cfg)
 	ec2Client := ec2.NewFromConfig(cfg)
 
-	ssmMap, err := getParametersByPath(ssmClient, path)
+	ssmMap, err := getParametersForRegion(ssmClient, region, path)
 	if err != nil {
-		log.Fatal(err.Error())
+		log.Fatalf("unable to get parameters for region %s, %v", region, err)
+	}
+	missingPaths := getMissingImagePaths(ec2Client, region, ssmMap)
+
+	deleteParameters(ssmClient, missingPaths, dryRun)
+}
+
+func getParametersForRegion(api GetParametersByPathApi, region string, path string) (map[string]string, error) {
+	ssmMap, err := getParametersByPath(api, path)
+	if err != nil {
+		return nil, err
 	}
 
-	fmt.Printf("found %d parameters in %s\n", len(ssmMap), region)
+	log.Printf("found %d parameters in %s\n", len(ssmMap), region)
+	return ssmMap, nil
+}
 
+func getMissingImagePaths(ec2Client DescribeImagesAPI, region string, ssmMap map[string]string) []string {
 	invalidAmiCount := 0
 	var invalidParameters []string
 	for key, amiId := range ssmMap {
 		if !verifyImageExists(ec2Client, amiId) {
-			fmt.Printf("SSM Parameter \"%s\" in \"%s\" points to AMI ID (%s) which does not exist and we can delete", key, region, amiId)
+			log.Printf("SSM Parameter \"%s\" in \"%s\" points to AMI ID (%s) which does not exist and we can delete", key, region, amiId)
 			invalidAmiCount++
 			invalidParameters = append(invalidParameters, key)
 		}
 	}
-	fmt.Printf("found %d invalid AMI IDs in \"%s\"\n", invalidAmiCount, region)
-	if !dryRun {
-		//deleteParameters(ssmClient, invalidParameters)
-	} else {
-		fmt.Printf("dry run: would have deleted %d parameters\n", len(invalidParameters))
-	}
+	log.Printf("found %d invalid AMI IDs in \"%s\"\n", invalidAmiCount, region)
+	return invalidParameters
 }
 
-func deleteParameters(api DeleteParametersApi, ssmPaths []string) {
+func deleteParameters(api DeleteParametersApi, ssmPaths []string, dryRun bool) {
 	input := &ssm.DeleteParametersInput{
 		Names: ssmPaths,
 	}
-	_, err := api.DeleteParameters(context.Background(), input)
-	if err != nil {
-		return
+	if dryRun {
+		log.Printf("DRY RUN: would have deleted %d parameters\n", len(ssmPaths))
+		for _, path := range ssmPaths {
+			log.Printf("\t - \"%s\"\n", path)
+		}
+	} else {
+		_, err := api.DeleteParameters(context.Background(), input)
+		if err != nil {
+			return
+		}
 	}
 }
 
@@ -111,7 +147,7 @@ func getParametersByPath(api GetParametersByPathApi, path string) (map[string]st
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(context.Background())
 		if err != nil {
-			log.Printf("failed to get next page, %v", err)
+			//log.Printf("failed to get next page, %v", err)
 			return nil, errors.New("failed to get next page")
 		}
 
@@ -138,23 +174,4 @@ func verifyImageExists(api DescribeImagesAPI, id string) bool {
 		return false
 	}
 	return true
-}
-
-func getAllRegions(api DescribeRegionsAPI) ([]string, error) {
-	input := &ec2.DescribeRegionsInput{
-		AllRegions: aws.Bool(false), // Only get enabled regions
-	}
-	result, err := api.DescribeRegions(context.Background(), input)
-	if err != nil {
-		return nil, fmt.Errorf("error fetching AWS regions: %w", err)
-	}
-
-	regions := make([]string, 0, len(result.Regions))
-	for _, region := range result.Regions {
-		if region.RegionName != nil {
-			regions = append(regions, *region.RegionName)
-		}
-	}
-
-	return regions, nil
 }
