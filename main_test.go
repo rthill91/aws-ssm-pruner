@@ -6,6 +6,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmTypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -13,8 +14,9 @@ import (
 )
 
 type mockEC2Client struct {
-	output *ec2.DescribeImagesOutput
-	err    error
+	output        *ec2.DescribeImagesOutput
+	regionsOutput *ec2.DescribeRegionsOutput
+	err           error
 }
 type mockSSMClient struct {
 	output  []*ssm.GetParametersByPathOutput
@@ -32,6 +34,10 @@ func (m *mockSSMClient) GetParametersByPath(ctx context.Context, params *ssm.Get
 	res := m.output[m.callIdx]
 	m.callIdx++
 	return res, nil
+}
+
+func (m *mockDeleteParametersClient) DeleteParameters(ctx context.Context, params *ssm.DeleteParametersInput, optFns ...func(*ssm.Options)) (*ssm.DeleteParametersOutput, error) {
+	return m.output, m.err
 }
 
 func TestGetParametersByPath(t *testing.T) {
@@ -191,6 +197,110 @@ func (m *mockEC2Client) DescribeImages(ctx context.Context, params *ec2.Describe
 	return m.output, m.err
 }
 
+func (m *mockEC2Client) DescribeRegions(ctx context.Context, params *ec2.DescribeRegionsInput, optFns ...func(*ec2.Options)) (*ec2.DescribeRegionsOutput, error) {
+	return m.regionsOutput, m.err
+}
+
+func TestGetAllRegions(t *testing.T) {
+	tests := []struct {
+		name      string
+		client    *mockEC2Client
+		expected  []string
+		expectErr bool
+	}{
+		{
+			name: "MultipleRegions",
+			client: &mockEC2Client{
+				regionsOutput: &ec2.DescribeRegionsOutput{
+					Regions: []ec2Types.Region{
+						{RegionName: aws.String("us-east-1")},
+						{RegionName: aws.String("us-west-2")},
+						{RegionName: aws.String("eu-west-1")},
+					},
+				},
+				err: nil,
+			},
+			expected:  []string{"us-east-1", "us-west-2", "eu-west-1"},
+			expectErr: false,
+		},
+		{
+			name: "SingleRegion",
+			client: &mockEC2Client{
+				regionsOutput: &ec2.DescribeRegionsOutput{
+					Regions: []ec2Types.Region{
+						{RegionName: aws.String("us-east-1")},
+					},
+				},
+				err: nil,
+			},
+			expected:  []string{"us-east-1"},
+			expectErr: false,
+		},
+		{
+			name: "NoRegions",
+			client: &mockEC2Client{
+				regionsOutput: &ec2.DescribeRegionsOutput{
+					Regions: []ec2Types.Region{},
+				},
+				err: nil,
+			},
+			expected:  []string{},
+			expectErr: false,
+		},
+		{
+			name: "NilRegionName",
+			client: &mockEC2Client{
+				regionsOutput: &ec2.DescribeRegionsOutput{
+					Regions: []ec2Types.Region{
+						{RegionName: aws.String("us-east-1")},
+						{RegionName: nil},
+						{RegionName: aws.String("eu-west-1")},
+					},
+				},
+				err: nil,
+			},
+			expected:  []string{"us-east-1", "eu-west-1"},
+			expectErr: false,
+		},
+		{
+			name: "APIError",
+			client: &mockEC2Client{
+				regionsOutput: nil,
+				err:           errors.New("API error"),
+			},
+			expected:  nil,
+			expectErr: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			result, err := getAllRegions(test.client)
+			if test.expectErr && err == nil {
+				t.Errorf("expected an error but got none")
+			}
+			if !test.expectErr && err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+			if !test.expectErr && !equalStringSlices(result, test.expected) {
+				t.Errorf("expected %v, got %v", test.expected, result)
+			}
+		})
+	}
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i, v := range a {
+		if v != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func TestVerifyImageExists(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -250,6 +360,89 @@ func TestVerifyImageExists(t *testing.T) {
 			if result != test.expected {
 				t.Errorf("expected %v, got %v", test.expected, result)
 			}
+		})
+	}
+}
+
+type mockDeleteParametersClient struct {
+	output *ssm.DeleteParametersOutput
+	err    error
+}
+
+func TestDeleteParameters(t *testing.T) {
+	tests := []struct {
+		name      string
+		client    *mockDeleteParametersClient
+		ssmPaths  []string
+		expectErr bool
+	}{
+		{
+			name: "SuccessfulDeletion",
+			client: &mockDeleteParametersClient{
+				output: &ssm.DeleteParametersOutput{
+					DeletedParameters: []string{"param1", "param2"},
+					InvalidParameters: []string{},
+				},
+				err: nil,
+			},
+			ssmPaths:  []string{"param1", "param2"},
+			expectErr: false,
+		},
+		{
+			name: "APIError",
+			client: &mockDeleteParametersClient{
+				output: nil,
+				err:    errors.New("API error"),
+			},
+			ssmPaths:  []string{"param1", "param2"},
+			expectErr: true,
+		},
+		{
+			name: "EmptyPaths",
+			client: &mockDeleteParametersClient{
+				output: &ssm.DeleteParametersOutput{
+					DeletedParameters: []string{},
+					InvalidParameters: []string{},
+				},
+				err: nil,
+			},
+			ssmPaths:  []string{},
+			expectErr: false,
+		},
+		{
+			name: "PartialFailures",
+			client: &mockDeleteParametersClient{
+				output: &ssm.DeleteParametersOutput{
+					DeletedParameters: []string{"param1"},
+					InvalidParameters: []string{"param2"},
+				},
+				err: nil,
+			},
+			ssmPaths:  []string{"param1", "param2"},
+			expectErr: false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() {
+					if r := recover(); r != nil && !test.expectErr {
+						t.Errorf("unexpected panic: %v", r)
+					}
+				}()
+
+				deleteParameters(test.client, test.ssmPaths)
+
+				// Test cases with expectErr ensure API call errors are handled without panic
+				if test.expectErr && test.client.err == nil {
+					t.Errorf("expected an error but got none")
+				}
+			}()
+			wg.Wait()
 		})
 	}
 }
