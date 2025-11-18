@@ -5,12 +5,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log"
+	"os"
+	"sync"
+
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
-	"log"
-	"sync"
 )
 
 type DeleteParametersApi interface {
@@ -30,9 +32,14 @@ type DescribeRegionsAPI interface {
 }
 
 func main() {
-	path := flag.String("path", "/", "The SSM path to query")
+	path := flag.String("path", "", "The SSM path to query [required]")
 	dryRun := flag.Bool("dry-run", false, "Do not delete any parameters")
 	flag.Parse()
+
+	if *path == "" {
+		flag.Usage()
+		os.Exit(1)
+	}
 
 	ctx := context.Background()
 	cfg, err := config.LoadDefaultConfig(ctx)
@@ -119,6 +126,7 @@ func getMissingImagePaths(ec2Client DescribeImagesAPI, region string, ssmMap map
 }
 
 func deleteParameters(api DeleteParametersApi, ssmPaths []string, dryRun bool) {
+	//TODO consider batching
 	input := &ssm.DeleteParametersInput{
 		Names: ssmPaths,
 	}
@@ -130,7 +138,7 @@ func deleteParameters(api DeleteParametersApi, ssmPaths []string, dryRun bool) {
 	} else {
 		_, err := api.DeleteParameters(context.Background(), input)
 		if err != nil {
-			return
+			log.Printf("Error deleting SSM Parameters: %v", err)
 		}
 	}
 }
@@ -162,6 +170,7 @@ func getParametersByPath(api GetParametersByPathApi, path string) (map[string]st
 }
 
 func verifyImageExists(api DescribeImagesAPI, id string) bool {
+	//TODO consider batching describeimages calls
 	input := &ec2.DescribeImagesInput{
 		ImageIds: []string{id},
 	}

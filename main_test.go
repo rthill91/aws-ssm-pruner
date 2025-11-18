@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"errors"
+	"log"
+	"strings"
+	"testing"
+
 	"github.com/aws/aws-sdk-go-v2/aws"
 	ec2Types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmTypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
-	"strings"
-	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 )
@@ -71,6 +73,16 @@ func (m mockDescribeImagesAPI) DescribeImages(ctx context.Context, params *ec2.D
 		}
 	}
 	return result, nil
+}
+
+type mockDeleteParametersAPI struct {
+	callCount int
+	err       error
+}
+
+func (m *mockDeleteParametersAPI) DeleteParameters(ctx context.Context, params *ssm.DeleteParametersInput, optFns ...func(*ssm.Options)) (*ssm.DeleteParametersOutput, error) {
+	m.callCount += len(params.Names)
+	return &ssm.DeleteParametersOutput{}, m.err
 }
 
 func TestGetAllRegions(t *testing.T) {
@@ -470,6 +482,67 @@ func TestVerifyImageExists(t *testing.T) {
 			result := verifyImageExists(tt.api, tt.imageID)
 			if result != tt.expected {
 				t.Errorf("verifyImageExists() = %v, expected %v", result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestDeleteParameters(t *testing.T) {
+	tests := []struct {
+		name     string
+		dryRun   bool
+		api      DeleteParametersApi
+		ssmPaths []string
+	}{
+		{
+			name:   "successful deletion",
+			dryRun: false,
+			api: &mockDeleteParametersAPI{
+				err: nil,
+			},
+			ssmPaths: []string{"/path/param1", "/path/param2"},
+		},
+		{
+			name:   "dry run - no deletion",
+			dryRun: true,
+			api: &mockDeleteParametersAPI{
+				err: nil,
+			},
+			ssmPaths: []string{"/path/param1", "/path/param2"},
+		},
+		{
+			name:   "empty parameter list",
+			dryRun: false,
+			api: &mockDeleteParametersAPI{
+				err: nil,
+			},
+			ssmPaths: []string{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Capture the log output for dryRun check
+			var logOutput strings.Builder
+			log.SetOutput(&logOutput)
+
+			deleteParameters(tt.api, tt.ssmPaths, tt.dryRun)
+
+			if tt.dryRun {
+				// If dryRun, ensure logs are as expected
+				for _, path := range tt.ssmPaths {
+					if !strings.Contains(logOutput.String(), path) {
+						t.Errorf("deleteParameters() dryRun: missing log entry for %s", path)
+					}
+				}
+			} else {
+				// If not dryRun, ensure expected call count matches
+				callCount := tt.api.(*mockDeleteParametersAPI).callCount
+				expectedCallCount := len(tt.ssmPaths)
+				result := callCount == expectedCallCount
+				if !result {
+					t.Errorf("deleteParameters() callCount = %v, expected %v", callCount, expectedCallCount)
+				}
 			}
 		})
 	}
